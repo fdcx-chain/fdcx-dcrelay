@@ -1,0 +1,638 @@
+// fdcx-dcrelay
+// joins two tls connections that send same one-time token and passes a few kilobytes between them
+// two FearDC clients that can not connect to each other tell their fdcx addresses through it
+// nothing is stored: tokens and addresses live only in memory while a tunnel runs, ip addresses only for limits
+
+#include <chrono>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+
+#ifdef _WIN32
+	#include <winsock2.h>
+	#include <ws2tcpip.h>
+
+	typedef SOCKET sock_t;
+	typedef WSAPOLLFD poll_t;
+	static const sock_t BAD_SOCK = INVALID_SOCKET;
+
+	static int sock_poll(poll_t *fds, size_t count, int ms) { return WSAPoll(fds, (ULONG)count, ms); }
+	static void sock_close(sock_t s) { closesocket(s); }
+
+	static void sock_nonblock(sock_t s)
+	{
+		u_long on = 1;
+		ioctlsocket(s, FIONBIO, &on);
+	}
+#else
+	#include <arpa/inet.h>
+	#include <fcntl.h>
+	#include <netinet/in.h>
+	#include <netinet/tcp.h>
+	#include <poll.h>
+	#include <sys/socket.h>
+	#include <unistd.h>
+
+	typedef int sock_t;
+	typedef struct pollfd poll_t;
+	static const sock_t BAD_SOCK = -1;
+
+	static int sock_poll(poll_t *fds, size_t count, int ms) { return poll(fds, (nfds_t)count, ms); }
+	static void sock_close(sock_t s) { close(s); }
+
+	static void sock_nonblock(sock_t s)
+	{
+		fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
+	}
+#endif
+
+using std::string;
+
+namespace {
+
+const char *VERSION = "1.0.0";
+const size_t MAX_CONNS = 4000; // all connections at once
+const int MAX_PER_IP = 16; // connections of one address at once
+const int NEW_PER_MIN = 120; // new connections of one address in a minute
+const int HELLO_SEC = 10; // tls handshake and token line
+const int WAIT_SEC = 30; // other side has this long to come
+const int TUNNEL_SEC = 30; // joined tunnel lives this long
+const size_t MAX_TUNNEL_BYTES = 16384; // each direction, handshake and address need far less
+const size_t MAX_LINE = 64; // token line
+const size_t TOKEN_LEN = 32; // hex
+const char *TOKEN_CMD = "$FDCXR ";
+const char *JOINED = "$FDCXR|"; // both sides get this when tunnel is ready
+const int STATS_SEC = 3600;
+
+enum class State { Hello, Wait, Joined };
+
+struct Conn {
+	sock_t sock = BAD_SOCK;
+	SSL *ssl = nullptr;
+	State state = State::Hello;
+	string ip, token, in, out;
+	Conn *peer = nullptr;
+	int64_t deadline = 0;
+	size_t passed = 0; // bytes this side sent into tunnel
+	bool wantWrite = false;
+	bool closeAfterFlush = false;
+	bool dead = false;
+};
+
+struct Stats {
+	uint64_t joined = 0, unmatched = 0, refused = 0, bad = 0;
+};
+
+volatile sig_atomic_t gStop = 0;
+std::vector<std::unique_ptr<Conn>> gConns;
+std::unordered_map<string, Conn*> gWaiting; // token of first side
+std::map<string, int> gActive; // connections of each address now
+std::map<string, int> gRecent; // new connections of each address in this minute
+Stats gStats;
+
+int64_t Now()
+{
+	return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void OnSignal(int)
+{
+	gStop = 1;
+}
+
+string Base32(const unsigned char *data, size_t size)
+{
+	static const char *ABC = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+	string out;
+	unsigned int acc = 0;
+	int bits = 0;
+
+	for (size_t pos = 0; pos < size; pos++) {
+		acc = (acc << 8) | data[pos];
+		bits += 8;
+
+		while (bits >= 5) {
+			bits -= 5;
+			out.push_back(ABC[(acc >> bits) & 31]);
+		}
+	}
+
+	if (bits > 0)
+		out.push_back(ABC[(acc << (5 - bits)) & 31]);
+
+	return out;
+}
+
+// SHA256/<base32> of certificate, same form as keyprint of adc and nmdc hub addresses
+string Keyprint(const string &certFile)
+{
+	FILE *file = fopen(certFile.c_str(), "r");
+
+	if (!file)
+		return "";
+
+	X509 *cert = PEM_read_X509(file, nullptr, nullptr, nullptr);
+	fclose(file);
+
+	if (!cert)
+		return "";
+
+	unsigned char *der = nullptr;
+	int size = i2d_X509(cert, &der);
+	X509_free(cert);
+
+	if (size <= 0)
+		return "";
+
+	unsigned char hash[EVP_MAX_MD_SIZE];
+	unsigned int hashSize = 0;
+	EVP_Digest(der, (size_t)size, hash, &hashSize, EVP_sha256(), nullptr);
+	OPENSSL_free(der);
+	return "SHA256/" + Base32(hash, hashSize);
+}
+
+bool ValidToken(const string &token)
+{
+	if (token.size() != TOKEN_LEN)
+		return false;
+
+	for (char ch: token) {
+		if (!(((ch >= '0') && (ch <= '9')) || ((ch >= 'a') && (ch <= 'f'))))
+			return false;
+	}
+
+	return true;
+}
+
+string AddrText(const sockaddr_storage &addr)
+{
+	char text[INET6_ADDRSTRLEN] = {0};
+
+	if (addr.ss_family == AF_INET6) {
+		const sockaddr_in6 *six = (const sockaddr_in6*)&addr;
+		inet_ntop(AF_INET6, (void*)&six->sin6_addr, text, sizeof(text));
+	} else if (addr.ss_family == AF_INET) {
+		const sockaddr_in *four = (const sockaddr_in*)&addr;
+		inet_ntop(AF_INET, (void*)&four->sin_addr, text, sizeof(text));
+	}
+
+	string out(text);
+
+	if (out.compare(0, 7, "::ffff:") == 0) // ipv4 on dual stack socket
+		out.erase(0, 7);
+
+	return out;
+}
+
+void Flush(Conn *conn);
+
+void Kill(Conn *conn)
+{
+	if (conn->dead)
+		return;
+
+	conn->dead = true;
+
+	if (conn->state == State::Wait) {
+		auto it = gWaiting.find(conn->token);
+
+		if ((it != gWaiting.end()) && (it->second == conn))
+			gWaiting.erase(it);
+	}
+
+	if (--gActive[conn->ip] <= 0)
+		gActive.erase(conn->ip);
+
+	if (conn->ssl) {
+		ERR_clear_error();
+		SSL_shutdown(conn->ssl); // note: one try, socket is non-blocking
+		SSL_free(conn->ssl);
+		conn->ssl = nullptr;
+	}
+
+	sock_close(conn->sock);
+	conn->sock = BAD_SOCK;
+
+	// note: other side still gets what is on its way, then it closes too
+	if (conn->peer) {
+		Conn *peer = conn->peer;
+		peer->peer = nullptr;
+		conn->peer = nullptr;
+		peer->closeAfterFlush = true;
+		Flush(peer);
+	}
+}
+
+void Flush(Conn *conn)
+{
+	while (!conn->dead && !conn->out.empty()) {
+		ERR_clear_error(); // note: SSL_get_error needs an empty queue
+		int sent = SSL_write(conn->ssl, conn->out.data(), (int)conn->out.size());
+
+		if (sent > 0) {
+			conn->out.erase(0, (size_t)sent);
+			continue;
+		}
+
+		int err = SSL_get_error(conn->ssl, sent);
+
+		if (err == SSL_ERROR_WANT_WRITE) {
+			conn->wantWrite = true;
+			return;
+		}
+
+		if (err == SSL_ERROR_WANT_READ)
+			return;
+
+		Kill(conn);
+		return;
+	}
+
+	if (!conn->dead && conn->out.empty() && conn->closeAfterFlush)
+		Kill(conn);
+}
+
+void Join(Conn *first, Conn *second)
+{
+	first->peer = second;
+	second->peer = first;
+	first->state = State::Joined;
+	second->state = State::Joined;
+	first->deadline = second->deadline = Now() + TUNNEL_SEC;
+	first->out.append(JOINED);
+	second->out.append(JOINED);
+	gStats.joined++;
+}
+
+void Forward(Conn *conn, const char *data, size_t size)
+{
+	conn->passed += size;
+
+	if (conn->passed > MAX_TUNNEL_BYTES) { // note: tunnel is only for addresses, never for files
+		Kill(conn);
+		return;
+	}
+
+	if (conn->peer)
+		conn->peer->out.append(data, size);
+}
+
+void OnData(Conn *conn, const char *data, size_t size)
+{
+	if (conn->state == State::Joined) {
+		Forward(conn, data, size);
+		return;
+	}
+
+	if (conn->state == State::Wait) { // note: nothing is sent before tunnel is ready
+		gStats.bad++;
+		Kill(conn);
+		return;
+	}
+
+	conn->in.append(data, size);
+	size_t end = conn->in.find('|');
+
+	if (end == string::npos) {
+		if (conn->in.size() > MAX_LINE) {
+			gStats.bad++;
+			Kill(conn);
+		}
+
+		return;
+	}
+
+	const size_t head = strlen(TOKEN_CMD);
+
+	if ((end > MAX_LINE) || (conn->in.compare(0, head, TOKEN_CMD) != 0) || !ValidToken(conn->in.substr(head, end - head))) {
+		gStats.bad++;
+		Kill(conn);
+		return;
+	}
+
+	conn->token = conn->in.substr(head, end - head);
+	string rest = conn->in.substr(end + 1);
+	conn->in.clear();
+	auto it = gWaiting.find(conn->token);
+
+	if (it == gWaiting.end()) {
+		if (!rest.empty()) {
+			gStats.bad++;
+			Kill(conn);
+			return;
+		}
+
+		conn->state = State::Wait;
+		conn->deadline = Now() + WAIT_SEC;
+		gWaiting[conn->token] = conn;
+		return;
+	}
+
+	Conn *first = it->second;
+	gWaiting.erase(it);
+	Join(first, conn);
+
+	if (!rest.empty())
+		Forward(conn, rest.data(), rest.size());
+
+	Flush(first);
+}
+
+void Step(Conn *conn)
+{
+	if (conn->dead)
+		return;
+
+	conn->wantWrite = false;
+
+	if (!SSL_is_init_finished(conn->ssl)) {
+		ERR_clear_error();
+		int done = SSL_do_handshake(conn->ssl);
+
+		if (done != 1) {
+			int err = SSL_get_error(conn->ssl, done);
+
+			if (err == SSL_ERROR_WANT_WRITE)
+				conn->wantWrite = true;
+			else if (err != SSL_ERROR_WANT_READ)
+				Kill(conn);
+
+			return;
+		}
+	}
+
+	char buf[4096];
+
+	while (!conn->dead) {
+		ERR_clear_error();
+		int got = SSL_read(conn->ssl, buf, sizeof(buf));
+
+		if (got > 0) {
+			OnData(conn, buf, (size_t)got);
+			continue;
+		}
+
+		int err = SSL_get_error(conn->ssl, got);
+
+		if (err == SSL_ERROR_WANT_READ)
+			break;
+
+		if (err == SSL_ERROR_WANT_WRITE) {
+			conn->wantWrite = true;
+			break;
+		}
+
+		Kill(conn); // note: closed by other side or broken
+		return;
+	}
+
+	if (conn->dead)
+		return;
+
+	Flush(conn);
+
+	if (conn->peer)
+		Flush(conn->peer);
+}
+
+void Accept(sock_t listener, SSL_CTX *ctx)
+{
+	for (;;) {
+		sockaddr_storage addr;
+		socklen_t size = sizeof(addr);
+		sock_t sock = accept(listener, (sockaddr*)&addr, &size);
+
+		if (sock == BAD_SOCK)
+			return;
+
+		string ip = AddrText(addr);
+
+		if ((gConns.size() >= MAX_CONNS) || (gActive[ip] >= MAX_PER_IP) || (gRecent[ip] >= NEW_PER_MIN)) {
+			if (gActive[ip] == 0)
+				gActive.erase(ip);
+
+			gStats.refused++;
+			sock_close(sock);
+			continue;
+		}
+
+		gRecent[ip]++;
+		gActive[ip]++;
+		sock_nonblock(sock);
+		int on = 1;
+		setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char*)&on, sizeof(on));
+
+		std::unique_ptr<Conn> conn(new Conn());
+		conn->sock = sock;
+		conn->ip = ip;
+		conn->deadline = Now() + HELLO_SEC;
+		conn->ssl = SSL_new(ctx);
+		SSL_set_fd(conn->ssl, (int)sock);
+		SSL_set_accept_state(conn->ssl);
+		gConns.push_back(std::move(conn));
+	}
+}
+
+sock_t Listen(const string &bindAddr, int port)
+{
+	sock_t sock = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+
+	if (sock == BAD_SOCK)
+		return BAD_SOCK;
+
+	int on = 1, off = 0;
+	setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (const char*)&on, sizeof(on));
+	setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&off, sizeof(off)); // note: ipv4 comes on same socket
+
+	sockaddr_in6 addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin6_family = AF_INET6;
+	addr.sin6_port = htons((uint16_t)port);
+
+	if (inet_pton(AF_INET6, bindAddr.c_str(), &addr.sin6_addr) != 1) {
+		sock_close(sock);
+		return BAD_SOCK;
+	}
+
+	if ((bind(sock, (sockaddr*)&addr, sizeof(addr)) != 0) || (listen(sock, 128) != 0)) {
+		sock_close(sock);
+		return BAD_SOCK;
+	}
+
+	sock_nonblock(sock);
+	return sock;
+}
+
+void Usage()
+{
+	printf("fdcx-dcrelay %s\n\n", VERSION);
+	printf("  -p <port>     listen port, default 4130\n");
+	printf("  -b <address>  listen address, default :: (ipv6 and ipv4)\n");
+	printf("  -c <file>     certificate, pem\n");
+	printf("  -k <file>     private key, pem\n");
+	printf("  --keyprint    show keyprint of certificate for FearDC and stop\n");
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+	int port = 4130;
+	string bindAddr("::"), certFile, keyFile;
+	bool showKeyprint = false;
+
+	for (int pos = 1; pos < argc; pos++) {
+		string arg(argv[pos]);
+
+		if ((arg == "-p") && (pos + 1 < argc))
+			port = atoi(argv[++pos]);
+		else if ((arg == "-b") && (pos + 1 < argc))
+			bindAddr = argv[++pos];
+		else if ((arg == "-c") && (pos + 1 < argc))
+			certFile = argv[++pos];
+		else if ((arg == "-k") && (pos + 1 < argc))
+			keyFile = argv[++pos];
+		else if (arg == "--keyprint")
+			showKeyprint = true;
+		else {
+			Usage();
+			return 1;
+		}
+	}
+
+	if (certFile.empty() || (!showKeyprint && keyFile.empty()) || (port <= 0) || (port > 65535)) {
+		Usage();
+		return 1;
+	}
+
+	string keyprint = Keyprint(certFile);
+
+	if (keyprint.empty()) {
+		fprintf(stderr, "Certificate can not be read: %s\n", certFile.c_str());
+		return 1;
+	}
+
+	if (showKeyprint) {
+		printf("%s\n", keyprint.c_str());
+		return 0;
+	}
+
+#ifdef _WIN32
+	WSADATA wsa;
+	WSAStartup(MAKEWORD(2, 2), &wsa);
+#else
+	signal(SIGPIPE, SIG_IGN);
+	signal(SIGTERM, OnSignal);
+#endif
+	signal(SIGINT, OnSignal);
+
+	SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+	SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+	SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+
+	if ((SSL_CTX_use_certificate_file(ctx, certFile.c_str(), SSL_FILETYPE_PEM) != 1) || (SSL_CTX_use_PrivateKey_file(ctx, keyFile.c_str(), SSL_FILETYPE_PEM) != 1) ||
+		(SSL_CTX_check_private_key(ctx) != 1)) {
+		fprintf(stderr, "Certificate or key can not be used: %s %s\n", certFile.c_str(), keyFile.c_str());
+		return 1;
+	}
+
+	sock_t listener = Listen(bindAddr, port);
+
+	if (listener == BAD_SOCK) {
+		fprintf(stderr, "Can not listen on [%s]:%d\n", bindAddr.c_str(), port);
+		return 1;
+	}
+
+	printf("fdcx-dcrelay %s listens on [%s]:%d, keyprint %s\n", VERSION, bindAddr.c_str(), port, keyprint.c_str());
+	fflush(stdout);
+
+	int64_t minuteAt = Now(), statsAt = Now();
+	std::vector<poll_t> fds;
+	std::vector<Conn*> owners;
+
+	while (!gStop) {
+		fds.clear();
+		owners.clear();
+		poll_t lis;
+		memset(&lis, 0, sizeof(lis));
+		lis.fd = listener;
+		lis.events = POLLIN;
+		fds.push_back(lis);
+		owners.push_back(nullptr);
+
+		for (auto &conn: gConns) {
+			poll_t one;
+			memset(&one, 0, sizeof(one));
+			one.fd = conn->sock;
+			one.events = POLLIN;
+
+			if (conn->wantWrite || !conn->out.empty())
+				one.events |= POLLOUT;
+
+			fds.push_back(one);
+			owners.push_back(conn.get());
+		}
+
+		int ready = sock_poll(fds.data(), fds.size(), 1000);
+
+		if (ready > 0) {
+			for (size_t pos = 1; pos < fds.size(); pos++) {
+				if (fds[pos].revents)
+					Step(owners[pos]);
+			}
+
+			if (fds[0].revents & POLLIN)
+				Accept(listener, ctx);
+		}
+
+		int64_t now = Now();
+
+		for (auto &conn: gConns) {
+			if (!conn->dead && (now >= conn->deadline)) {
+				if (conn->state == State::Wait)
+					gStats.unmatched++;
+
+				Kill(conn.get());
+			}
+		}
+
+		for (size_t pos = gConns.size(); pos > 0; pos--) {
+			if (gConns[pos - 1]->dead)
+				gConns.erase(gConns.begin() + (pos - 1));
+		}
+
+		if (now - minuteAt >= 60) {
+			minuteAt = now;
+			gRecent.clear();
+		}
+
+		if (now - statsAt >= STATS_SEC) {
+			statsAt = now;
+			printf("tunnels %llu, unmatched %llu, refused %llu, bad %llu, open %zu\n", (unsigned long long)gStats.joined, (unsigned long long)gStats.unmatched,
+				(unsigned long long)gStats.refused, (unsigned long long)gStats.bad, gConns.size());
+			fflush(stdout);
+			gStats = Stats();
+		}
+	}
+
+	for (auto &conn: gConns)
+		Kill(conn.get());
+
+	gConns.clear();
+	sock_close(listener);
+	SSL_CTX_free(ctx);
+	printf("fdcx-dcrelay stopped\n");
+	return 0;
+}
