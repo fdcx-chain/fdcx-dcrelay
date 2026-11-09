@@ -1,0 +1,2 @@
+# Out-of-tree CMake build dir (cmake creates it), binary at build/fdcx-dcrelay.
+/build/
