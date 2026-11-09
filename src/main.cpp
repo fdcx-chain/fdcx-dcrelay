@@ -3,6 +3,7 @@
 // two FearDC clients that can not connect to each other tell their fdcx addresses through it
 // nothing is stored: tokens and addresses live only in memory while a tunnel runs, ip addresses only for limits
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -41,7 +42,9 @@
 	#include <fcntl.h>
 	#include <netinet/in.h>
 	#include <netinet/tcp.h>
+	#include <cerrno>
 	#include <poll.h>
+	#include <sys/resource.h>
 	#include <sys/socket.h>
 	#include <unistd.h>
 
@@ -63,8 +66,10 @@ using std::string;
 namespace {
 
 const char *VERSION = "1.0.0";
-const size_t MAX_CONNS = 4000; // all connections at once
-const int MAX_PER_IP = 16; // connections of one address at once
+const size_t MAX_CONNS = 4000; // all connections at once, less when system gives fewer file handles
+const size_t SPARE_FILES = 64; // handles for listener, log, openssl and system besides connections
+const int MAX_PER_IP = 16; // connections of one address at once, ipv6 /64 counts as one address
+const int MAX_PER_NET = 64; // connections of one ipv6 /48 at once, a provider gives one customer at most that much
 const int NEW_PER_MIN = 120; // new connections of one address in a minute
 const int HELLO_SEC = 10; // tls handshake and token line
 const int WAIT_SEC = 30; // other side has this long to come
@@ -82,23 +87,27 @@ struct Conn {
 	sock_t sock = BAD_SOCK;
 	SSL *ssl = nullptr;
 	State state = State::Hello;
-	string ip, token, in, out;
+	string ip, net, token, in, out; // ip and net are keys of limits, net is empty for ipv4
 	Conn *peer = nullptr;
 	int64_t deadline = 0;
 	size_t passed = 0; // bytes this side sent into tunnel
 	bool wantWrite = false;
+	bool writeWaitsRead = false; // tls write needs data from other side first, socket being writable does not help
 	bool closeAfterFlush = false;
 	bool dead = false;
 };
 
 struct Stats {
-	uint64_t joined = 0, unmatched = 0, refused = 0, bad = 0;
+	uint64_t joined = 0, unmatched = 0, refused = 0, bad = 0, full = 0; // full: system had no file handle for a new connection
 };
 
 volatile sig_atomic_t gStop = 0;
+size_t gMaxConns = MAX_CONNS;
+int64_t gListenAgain = 0; // listener is left out of poll until this second, waiting connection would wake it at once
 std::vector<std::unique_ptr<Conn>> gConns;
 std::unordered_map<string, Conn*> gWaiting; // token of first side
 std::map<string, int> gActive; // connections of each address now
+std::map<string, int> gNet; // connections of each ipv6 /48 now
 std::map<string, int> gRecent; // new connections of each address in this minute
 Stats gStats;
 
@@ -176,24 +185,33 @@ bool ValidToken(const string &token)
 	return true;
 }
 
-string AddrText(const sockaddr_storage &addr)
+// keys of limits: ip is ipv4 address or ipv6 /64 that one connection gets, net is ipv6 /48 of one customer, empty for ipv4
+void AddrKeys(const sockaddr_storage &addr, string &ip, string &net)
 {
+	static const unsigned char MAPPED[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
 	char text[INET6_ADDRSTRLEN] = {0};
+	ip.clear();
+	net.clear();
 
 	if (addr.ss_family == AF_INET6) {
-		const sockaddr_in6 *six = (const sockaddr_in6*)&addr;
-		inet_ntop(AF_INET6, (void*)&six->sin6_addr, text, sizeof(text));
+		in6_addr six = ((const sockaddr_in6*)&addr)->sin6_addr;
+
+		if (memcmp(six.s6_addr, MAPPED, sizeof(MAPPED)) == 0) { // ipv4 on dual stack socket
+			inet_ntop(AF_INET, (void*)&six.s6_addr[12], text, sizeof(text));
+			ip = text;
+			return;
+		}
+
+		memset(&six.s6_addr[8], 0, 8);
+		inet_ntop(AF_INET6, (void*)&six, text, sizeof(text));
+		ip = text;
+		memset(&six.s6_addr[6], 0, 2);
+		inet_ntop(AF_INET6, (void*)&six, text, sizeof(text));
+		net = text;
 	} else if (addr.ss_family == AF_INET) {
-		const sockaddr_in *four = (const sockaddr_in*)&addr;
-		inet_ntop(AF_INET, (void*)&four->sin_addr, text, sizeof(text));
+		inet_ntop(AF_INET, (void*)&((const sockaddr_in*)&addr)->sin_addr, text, sizeof(text));
+		ip = text;
 	}
-
-	string out(text);
-
-	if (out.compare(0, 7, "::ffff:") == 0) // ipv4 on dual stack socket
-		out.erase(0, 7);
-
-	return out;
 }
 
 void Flush(Conn *conn);
@@ -214,6 +232,9 @@ void Kill(Conn *conn)
 
 	if (--gActive[conn->ip] <= 0)
 		gActive.erase(conn->ip);
+
+	if (!conn->net.empty() && (--gNet[conn->net] <= 0))
+		gNet.erase(conn->net);
 
 	if (conn->ssl) {
 		ERR_clear_error();
@@ -253,8 +274,10 @@ void Flush(Conn *conn)
 			return;
 		}
 
-		if (err == SSL_ERROR_WANT_READ)
+		if (err == SSL_ERROR_WANT_READ) {
+			conn->writeWaitsRead = true;
 			return;
+		}
 
 		Kill(conn);
 		return;
@@ -356,6 +379,7 @@ void Step(Conn *conn)
 		return;
 
 	conn->wantWrite = false;
+	conn->writeWaitsRead = false; // note: write is tried again below after reading
 
 	if (!SSL_is_init_finished(conn->ssl)) {
 		ERR_clear_error();
@@ -414,15 +438,22 @@ void Accept(sock_t listener, SSL_CTX *ctx)
 		socklen_t size = sizeof(addr);
 		sock_t sock = accept(listener, (sockaddr*)&addr, &size);
 
-		if (sock == BAD_SOCK)
+		if (sock == BAD_SOCK) {
+#ifndef _WIN32
+			// note: connection stays in queue, listener would be readable at once again
+			if ((errno == EMFILE) || (errno == ENFILE) || (errno == ENOBUFS) || (errno == ENOMEM)) {
+				gStats.full++;
+				gListenAgain = Now() + 1;
+			}
+#endif
 			return;
+		}
 
-		string ip = AddrText(addr);
+		string ip, net;
+		AddrKeys(addr, ip, net);
+		auto count = [](const std::map<string, int> &list, const string &key) { auto it = list.find(key); return (it == list.end()) ? 0 : it->second; };
 
-		if ((gConns.size() >= MAX_CONNS) || (gActive[ip] >= MAX_PER_IP) || (gRecent[ip] >= NEW_PER_MIN)) {
-			if (gActive[ip] == 0)
-				gActive.erase(ip);
-
+		if ((gConns.size() >= gMaxConns) || (count(gActive, ip) >= MAX_PER_IP) || (count(gRecent, ip) >= NEW_PER_MIN) || (!net.empty() && (count(gNet, net) >= MAX_PER_NET))) {
 			gStats.refused++;
 			sock_close(sock);
 			continue;
@@ -430,6 +461,10 @@ void Accept(sock_t listener, SSL_CTX *ctx)
 
 		gRecent[ip]++;
 		gActive[ip]++;
+
+		if (!net.empty())
+			gNet[net]++;
+
 		sock_nonblock(sock);
 		int on = 1;
 		setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char*)&on, sizeof(on));
@@ -437,36 +472,36 @@ void Accept(sock_t listener, SSL_CTX *ctx)
 		std::unique_ptr<Conn> conn(new Conn());
 		conn->sock = sock;
 		conn->ip = ip;
+		conn->net = net;
 		conn->deadline = Now() + HELLO_SEC;
 		conn->ssl = SSL_new(ctx);
+
+		if (!conn->ssl) { // note: no memory, kill gives counts and socket back
+			gStats.refused++;
+			Kill(conn.get());
+			continue;
+		}
+
 		SSL_set_fd(conn->ssl, (int)sock);
 		SSL_set_accept_state(conn->ssl);
 		gConns.push_back(std::move(conn));
 	}
 }
 
-sock_t Listen(const string &bindAddr, int port)
+sock_t ListenOn(const sockaddr_storage &addr, socklen_t size)
 {
-	sock_t sock = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+	sock_t sock = socket(addr.ss_family, SOCK_STREAM, IPPROTO_TCP);
 
 	if (sock == BAD_SOCK)
 		return BAD_SOCK;
 
 	int on = 1, off = 0;
 	setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (const char*)&on, sizeof(on));
-	setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&off, sizeof(off)); // note: ipv4 comes on same socket
 
-	sockaddr_in6 addr;
-	memset(&addr, 0, sizeof(addr));
-	addr.sin6_family = AF_INET6;
-	addr.sin6_port = htons((uint16_t)port);
+	if (addr.ss_family == AF_INET6)
+		setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&off, sizeof(off)); // note: ipv4 comes on same socket
 
-	if (inet_pton(AF_INET6, bindAddr.c_str(), &addr.sin6_addr) != 1) {
-		sock_close(sock);
-		return BAD_SOCK;
-	}
-
-	if ((bind(sock, (sockaddr*)&addr, sizeof(addr)) != 0) || (listen(sock, 128) != 0)) {
+	if ((bind(sock, (const sockaddr*)&addr, size) != 0) || (listen(sock, 128) != 0)) {
 		sock_close(sock);
 		return BAD_SOCK;
 	}
@@ -475,11 +510,68 @@ sock_t Listen(const string &bindAddr, int port)
 	return sock;
 }
 
+// ipv6 address takes ipv4 too, ipv4 address only ipv4, default :: falls back to ipv4 on box without ipv6
+sock_t Listen(const string &bindAddr, int port)
+{
+	sockaddr_storage addr;
+	memset(&addr, 0, sizeof(addr));
+	sockaddr_in6 *six = (sockaddr_in6*)&addr;
+	sockaddr_in *four = (sockaddr_in*)&addr;
+
+	if (inet_pton(AF_INET6, bindAddr.c_str(), &six->sin6_addr) == 1) {
+		six->sin6_family = AF_INET6;
+		six->sin6_port = htons((uint16_t)port);
+		sock_t sock = ListenOn(addr, sizeof(sockaddr_in6));
+
+		if ((sock != BAD_SOCK) || (bindAddr != "::"))
+			return sock;
+
+		memset(&addr, 0, sizeof(addr));
+		four->sin_family = AF_INET;
+		four->sin_port = htons((uint16_t)port);
+		four->sin_addr.s_addr = htonl(INADDR_ANY);
+		return ListenOn(addr, sizeof(sockaddr_in));
+	}
+
+	if (inet_pton(AF_INET, bindAddr.c_str(), &four->sin_addr) == 1) {
+		four->sin_family = AF_INET;
+		four->sin_port = htons((uint16_t)port);
+		return ListenOn(addr, sizeof(sockaddr_in));
+	}
+
+	return BAD_SOCK;
+}
+
+// connections need file handles, default soft limit of a service is often 1024
+void RaiseFileLimit()
+{
+#ifndef _WIN32
+	const rlim_t want = (rlim_t)(MAX_CONNS + SPARE_FILES);
+	rlimit lim;
+
+	if (getrlimit(RLIMIT_NOFILE, &lim) != 0)
+		return;
+
+	if (lim.rlim_cur < want) {
+		rlimit raised = lim;
+		raised.rlim_cur = ((lim.rlim_max == RLIM_INFINITY) || (lim.rlim_max >= want)) ? want : lim.rlim_max;
+
+		if (setrlimit(RLIMIT_NOFILE, &raised) == 0)
+			lim = raised;
+	}
+
+	if (lim.rlim_cur < want) {
+		gMaxConns = (lim.rlim_cur > (rlim_t)(SPARE_FILES * 2)) ? (size_t)(lim.rlim_cur - SPARE_FILES) : SPARE_FILES;
+		printf("File handle limit is %llu, at most %zu connections\n", (unsigned long long)lim.rlim_cur, gMaxConns);
+	}
+#endif
+}
+
 void Usage()
 {
 	printf("fdcx-dcrelay %s\n\n", VERSION);
 	printf("  -p <port>     listen port, default 4130\n");
-	printf("  -b <address>  listen address, default :: (ipv6 and ipv4)\n");
+	printf("  -b <address>  listen address, default :: (ipv6 and ipv4), ipv4 address only ipv4\n");
 	printf("  -c <file>     certificate, pem\n");
 	printf("  -k <file>     private key, pem\n");
 	printf("  --keyprint    show keyprint of certificate for FearDC and stop\n");
@@ -541,6 +633,9 @@ int main(int argc, char **argv)
 	SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
 	SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
 	SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+	SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_TICKET); // note: each connection is new and short, nothing about it is kept
+	SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
+	SSL_CTX_set_num_tickets(ctx, 0);
 
 	if ((SSL_CTX_use_certificate_file(ctx, certFile.c_str(), SSL_FILETYPE_PEM) != 1) || (SSL_CTX_use_PrivateKey_file(ctx, keyFile.c_str(), SSL_FILETYPE_PEM) != 1) ||
 		(SSL_CTX_check_private_key(ctx) != 1)) {
@@ -556,6 +651,7 @@ int main(int argc, char **argv)
 	}
 
 	printf("fdcx-dcrelay %s listens on [%s]:%d, keyprint %s\n", VERSION, bindAddr.c_str(), port, keyprint.c_str());
+	RaiseFileLimit();
 	fflush(stdout);
 
 	int64_t minuteAt = Now(), statsAt = Now();
@@ -568,7 +664,7 @@ int main(int argc, char **argv)
 		poll_t lis;
 		memset(&lis, 0, sizeof(lis));
 		lis.fd = listener;
-		lis.events = POLLIN;
+		lis.events = (Now() >= gListenAgain) ? POLLIN : 0;
 		fds.push_back(lis);
 		owners.push_back(nullptr);
 
@@ -578,7 +674,7 @@ int main(int argc, char **argv)
 			one.fd = conn->sock;
 			one.events = POLLIN;
 
-			if (conn->wantWrite || !conn->out.empty())
+			if (conn->wantWrite || (!conn->out.empty() && !conn->writeWaitsRead))
 				one.events |= POLLOUT;
 
 			fds.push_back(one);
@@ -608,10 +704,7 @@ int main(int argc, char **argv)
 			}
 		}
 
-		for (size_t pos = gConns.size(); pos > 0; pos--) {
-			if (gConns[pos - 1]->dead)
-				gConns.erase(gConns.begin() + (pos - 1));
-		}
+		gConns.erase(std::remove_if(gConns.begin(), gConns.end(), [](const std::unique_ptr<Conn> &conn) { return conn->dead; }), gConns.end()); // note: one pass, also with thousands of dead
 
 		if (now - minuteAt >= 60) {
 			minuteAt = now;
@@ -620,8 +713,8 @@ int main(int argc, char **argv)
 
 		if (now - statsAt >= STATS_SEC) {
 			statsAt = now;
-			printf("tunnels %llu, unmatched %llu, refused %llu, bad %llu, open %zu\n", (unsigned long long)gStats.joined, (unsigned long long)gStats.unmatched,
-				(unsigned long long)gStats.refused, (unsigned long long)gStats.bad, gConns.size());
+			printf("tunnels %llu, unmatched %llu, refused %llu, bad %llu, no handle %llu, open %zu\n", (unsigned long long)gStats.joined, (unsigned long long)gStats.unmatched,
+				(unsigned long long)gStats.refused, (unsigned long long)gStats.bad, (unsigned long long)gStats.full, gConns.size());
 			fflush(stdout);
 			gStats = Stats();
 		}

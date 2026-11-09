@@ -6,7 +6,8 @@ other's FDCX address through it, when a hub may have changed the address it pass
 
 The relay stores nothing. Tokens and the bytes of a tunnel live only in memory while it runs. IP
 addresses are kept in memory only for the limits below, never written. Once an hour it prints counts
-(tunnels, unmatched, refused, bad, open), nothing about users.
+(tunnels, unmatched, refused, bad, no handle, open), nothing about users. TLS sessions are not cached
+and no session tickets are given, renegotiation is off.
 
 ## Protocol
 
@@ -17,8 +18,10 @@ addresses are kept in memory only for the limits below, never written. Once an h
    asked closes the connection, the relay closes the other side too.
 
 Limits: TLS handshake and token in 10 s, the other side within 30 s, a tunnel lives 30 s and passes
-at most 16 KB each way (never files), data before `$FDCXR|` closes the connection, 16 connections
-and 120 new ones a minute per IP, 4000 connections in all.
+at most 16 KB each way (never files), data from the first side before `$FDCXR|` closes the connection,
+data of the second side right after its token goes into the tunnel (clients send nothing before
+`$FDCXR|` anyway), 16 connections
+and 120 new ones a minute per IP (IPv6 per /64), 64 connections per IPv6 /48, 4000 connections in all.
 
 FearDC knows the keyprint of the relay certificate and talks only to a relay that has it.
 
@@ -41,5 +44,6 @@ fdcx-dcrelay -c <certificate> --keyprint
 - `-c`, `-k`: certificate and private key, PEM. A self-signed certificate is enough, clients check
   its keyprint, not a certificate authority. Keep the key readable only by the user that runs it.
 - `-p`: listen port, default 4130.
-- `-b`: listen address, default `::` (IPv6 and IPv4).
+- `-b`: listen address, default `::` (IPv6 and IPv4, only IPv4 on a box without IPv6), an IPv4
+  address listens on IPv4 only.
 - `--keyprint`: prints the keyprint of the certificate (`SHA256/...`) for clients and stops.
