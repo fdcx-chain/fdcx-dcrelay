@@ -14,8 +14,13 @@ and no session tickets are given, renegotiation is off.
 1. Both clients connect with TLS and send `$FDCXR <token>|`, token is 32 lowercase hex characters.
    They got it from each other through the hub (`$FDCXR` command, see NMDC.txt, extension FDCX).
 2. When the second one comes, both get `$FDCXR|`, then every byte goes to the other side.
-3. Clients run the normal NMDC client to client handshake and send `$FDCX <address>|`, the one who
-   asked closes the connection, the relay closes the other side too.
+3. Clients run the normal NMDC client to client handshake and send
+   `$FDCX <address> <certificate> <signature>|`, the one who asked closes the connection, the relay
+   closes the other side too. TLS ends at the relay, so each client proves its own client
+   certificate: certificate is its DER, signature is SHA-256 with its key over
+   `FDCX relay|<token>|<own nick>|<address>` in UTF-8, both base64 on one line. The other side
+   checks the signature and pins the SHA-256 keyprint of that certificate, the same one a direct
+   connection shows. An answer without good signature is no answer. The relay passes it unchanged.
 
 Limits: TLS handshake and token in 10 s, the other side within 30 s, a tunnel lives 30 s and passes
 at most 16 KB each way (never files), data from the first side before `$FDCXR|` closes the connection,
