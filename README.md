@@ -18,7 +18,8 @@ and no session tickets are given, renegotiation is off.
    `$FDCX <address> <certificate> <signature>|`, the one who asked closes the connection, the relay
    closes the other side too. TLS ends at the relay, so each client proves its own client
    certificate: certificate is its DER, signature is SHA-256 with its key over
-   `FDCX relay|<token>|<own nick>|<address>` in UTF-8, both base64 on one line. The other side
+   `FDCX relay|<token>|<own nick>|<address>` with the nick in hub encoding (bytes of `$MyNick`),
+   both base64 on one line. The other side
    checks the signature and pins the SHA-256 keyprint of that certificate, the same one a direct
    connection shows. An answer without good signature is no answer. The relay passes it unchanged.
 
