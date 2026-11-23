@@ -1,4 +1,6 @@
 // fdcx-dcrelay
+// Copyright (c) 2026 The FearDC developers
+// Distributed under the MIT software license, see the accompanying file LICENSE.
 // joins two tls connections that send same one-time token and passes a few kilobytes between them
 // two FearDC clients that can not connect to each other tell their fdcx addresses through it
 // nothing is stored: tokens and addresses live only in memory while a tunnel runs, ip addresses only for limits

@@ -53,3 +53,7 @@ fdcx-dcrelay -c <certificate> --keyprint
 - `-b`: listen address, default `::` (IPv6 and IPv4, only IPv4 on a box without IPv6), an IPv4
   address listens on IPv4 only.
 - `--keyprint`: prints the keyprint of the certificate (`SHA256/...`) for clients and stops.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
