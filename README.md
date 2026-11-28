@@ -27,7 +27,8 @@ Limits: TLS handshake and token in 10 s, the other side within 30 s, a tunnel li
 at most 16 KB each way (never files), data from the first side before `$FDCXR|` closes the connection,
 data of the second side right after its token goes into the tunnel (clients send nothing before
 `$FDCXR|` anyway), 16 connections
-and 120 new ones a minute per IP (IPv6 per /64), 64 connections per IPv6 /48, 4000 connections in all.
+and 120 new ones a minute per IP (IPv6 per /64), 64 connections and 480 new ones a minute per IPv6 /48,
+64 connections per IPv4 /24, 256 per IPv6 /32, 4000 connections in all.
 
 FearDC knows the keyprint of the relay certificate and talks only to a relay that has it.
 

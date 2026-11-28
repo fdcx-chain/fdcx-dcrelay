@@ -67,12 +67,15 @@ using std::string;
 
 namespace {
 
-const char *VERSION = "1.0.0";
+const char *VERSION = "1.0.1";
 const size_t MAX_CONNS = 4000; // all connections at once, less when system gives fewer file handles
 const size_t SPARE_FILES = 64; // handles for listener, log, openssl and system besides connections
 const int MAX_PER_IP = 16; // connections of one address at once, ipv6 /64 counts as one address
 const int MAX_PER_NET = 64; // connections of one ipv6 /48 at once, a provider gives one customer at most that much
+const int MAX_PER_WIDE4 = 64; // connections of one ipv4 /24 at once, a few servers rented in one network can not fill all
+const int MAX_PER_WIDE6 = 256; // connections of one ipv6 /32 at once, same for many /48 of one provider
 const int NEW_PER_MIN = 120; // new connections of one address in a minute
+const int NEW_PER_NET_MIN = 480; // new connections of one ipv6 /48 in a minute, each tls handshake costs cpu
 const int HELLO_SEC = 10; // tls handshake and token line
 const int WAIT_SEC = 30; // other side has this long to come
 const int TUNNEL_SEC = 30; // joined tunnel lives this long
@@ -89,7 +92,7 @@ struct Conn {
 	sock_t sock = BAD_SOCK;
 	SSL *ssl = nullptr;
 	State state = State::Hello;
-	string ip, net, token, in, out; // ip and net are keys of limits, net is empty for ipv4
+	string ip, net, wide, token, in, out; // ip, net and wide are keys of limits, net is empty for ipv4
 	Conn *peer = nullptr;
 	int64_t deadline = 0;
 	size_t passed = 0; // bytes this side sent into tunnel
@@ -110,7 +113,9 @@ std::vector<std::unique_ptr<Conn>> gConns;
 std::unordered_map<string, Conn*> gWaiting; // token of first side
 std::map<string, int> gActive; // connections of each address now
 std::map<string, int> gNet; // connections of each ipv6 /48 now
+std::map<string, int> gWide; // connections of each ipv4 /24 and ipv6 /32 now
 std::map<string, int> gRecent; // new connections of each address in this minute
+std::map<string, int> gRecentNet; // new connections of each ipv6 /48 in this minute
 Stats gStats;
 
 int64_t Now()
@@ -187,20 +192,32 @@ bool ValidToken(const string &token)
 	return true;
 }
 
-// keys of limits: ip is ipv4 address or ipv6 /64 that one connection gets, net is ipv6 /48 of one customer, empty for ipv4
-void AddrKeys(const sockaddr_storage &addr, string &ip, string &net)
+// ipv4 address and its /24 as limit keys
+void Ipv4Keys(const unsigned char *four, string &ip, string &wide)
+{
+	char text[INET_ADDRSTRLEN] = {0};
+	unsigned char range[4] = {four[0], four[1], four[2], 0};
+	inet_ntop(AF_INET, (void*)four, text, sizeof(text));
+	ip = text;
+	inet_ntop(AF_INET, (void*)range, text, sizeof(text));
+	wide = string(text) + "/24";
+}
+
+// keys of limits: ip is ipv4 address or ipv6 /64 that one connection gets, net is ipv6 /48 of one customer, empty for ipv4,
+// wide is ipv4 /24 or ipv6 /32 of one network or provider
+void AddrKeys(const sockaddr_storage &addr, string &ip, string &net, string &wide)
 {
 	static const unsigned char MAPPED[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
 	char text[INET6_ADDRSTRLEN] = {0};
 	ip.clear();
 	net.clear();
+	wide.clear();
 
 	if (addr.ss_family == AF_INET6) {
 		in6_addr six = ((const sockaddr_in6*)&addr)->sin6_addr;
 
 		if (memcmp(six.s6_addr, MAPPED, sizeof(MAPPED)) == 0) { // ipv4 on dual stack socket
-			inet_ntop(AF_INET, (void*)&six.s6_addr[12], text, sizeof(text));
-			ip = text;
+			Ipv4Keys(&six.s6_addr[12], ip, wide);
 			return;
 		}
 
@@ -210,9 +227,11 @@ void AddrKeys(const sockaddr_storage &addr, string &ip, string &net)
 		memset(&six.s6_addr[6], 0, 2);
 		inet_ntop(AF_INET6, (void*)&six, text, sizeof(text));
 		net = text;
+		memset(&six.s6_addr[4], 0, 2);
+		inet_ntop(AF_INET6, (void*)&six, text, sizeof(text));
+		wide = string(text) + "/32";
 	} else if (addr.ss_family == AF_INET) {
-		inet_ntop(AF_INET, (void*)&((const sockaddr_in*)&addr)->sin_addr, text, sizeof(text));
-		ip = text;
+		Ipv4Keys((const unsigned char*)&((const sockaddr_in*)&addr)->sin_addr, ip, wide);
 	}
 }
 
@@ -237,6 +256,9 @@ void Kill(Conn *conn)
 
 	if (!conn->net.empty() && (--gNet[conn->net] <= 0))
 		gNet.erase(conn->net);
+
+	if (!conn->wide.empty() && (--gWide[conn->wide] <= 0))
+		gWide.erase(conn->wide);
 
 	if (conn->ssl) {
 		ERR_clear_error();
@@ -451,11 +473,13 @@ void Accept(sock_t listener, SSL_CTX *ctx)
 			return;
 		}
 
-		string ip, net;
-		AddrKeys(addr, ip, net);
+		string ip, net, wide;
+		AddrKeys(addr, ip, net, wide);
 		auto count = [](const std::map<string, int> &list, const string &key) { auto it = list.find(key); return (it == list.end()) ? 0 : it->second; };
+		const int maxWide = net.empty() ? MAX_PER_WIDE4 : MAX_PER_WIDE6;
 
-		if ((gConns.size() >= gMaxConns) || (count(gActive, ip) >= MAX_PER_IP) || (count(gRecent, ip) >= NEW_PER_MIN) || (!net.empty() && (count(gNet, net) >= MAX_PER_NET))) {
+		if ((gConns.size() >= gMaxConns) || (count(gActive, ip) >= MAX_PER_IP) || (count(gRecent, ip) >= NEW_PER_MIN) ||
+			(!net.empty() && ((count(gNet, net) >= MAX_PER_NET) || (count(gRecentNet, net) >= NEW_PER_NET_MIN))) || (!wide.empty() && (count(gWide, wide) >= maxWide))) {
 			gStats.refused++;
 			sock_close(sock);
 			continue;
@@ -464,8 +488,13 @@ void Accept(sock_t listener, SSL_CTX *ctx)
 		gRecent[ip]++;
 		gActive[ip]++;
 
-		if (!net.empty())
+		if (!net.empty()) {
 			gNet[net]++;
+			gRecentNet[net]++;
+		}
+
+		if (!wide.empty())
+			gWide[wide]++;
 
 		sock_nonblock(sock);
 		int on = 1;
@@ -475,6 +504,7 @@ void Accept(sock_t listener, SSL_CTX *ctx)
 		conn->sock = sock;
 		conn->ip = ip;
 		conn->net = net;
+		conn->wide = wide;
 		conn->deadline = Now() + HELLO_SEC;
 		conn->ssl = SSL_new(ctx);
 
@@ -711,6 +741,7 @@ int main(int argc, char **argv)
 		if (now - minuteAt >= 60) {
 			minuteAt = now;
 			gRecent.clear();
+			gRecentNet.clear();
 		}
 
 		if (now - statsAt >= STATS_SEC) {
